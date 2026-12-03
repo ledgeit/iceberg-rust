@@ -125,6 +125,7 @@ impl SimpleSnapshotProducer {
             properties: self.intent.snapshot_properties.clone(),
             added_files: &self.intent.data_files,
             removed_files: &[],
+            removed_delete_files: &[],
             manifests,
             truncate_full_table: false,
         })
