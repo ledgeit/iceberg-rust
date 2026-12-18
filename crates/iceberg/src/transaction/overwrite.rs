@@ -184,6 +184,14 @@ impl TransactionAction for OverwriteAction {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use bytes::Bytes;
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use parquet::file::metadata::ParquetMetaDataReader;
+
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestListWriter,
@@ -193,6 +201,7 @@ mod tests {
     use crate::test_utils::commit_with_fresh_state;
     use crate::transaction::tests::make_v3_minimal_table_in_catalog;
     use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::writer::file_writer::ParquetWriter;
     use crate::{Catalog, ErrorKind};
 
     fn test_data_file(path: &str, partition_spec_id: i32) -> DataFile {
@@ -468,5 +477,194 @@ mod tests {
             .find(|m| m.manifest_path == original.manifest_path)
             .unwrap();
         assert_eq!(preserved, &original);
+    }
+
+    /// Parquet bytes with the table's three long columns (field ids 1, 2 and 3), `x` constant.
+    fn parquet_bytes(y: &[i64]) -> Bytes {
+        let field = |name: &str, id: i32| {
+            Field::new(name, DataType::Int64, false).with_metadata(std::collections::HashMap::from(
+                [(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())],
+            ))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            field("x", 1),
+            field("y", 2),
+            field("z", 3),
+        ]));
+        let n = y.len();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![300; n])),
+            Arc::new(Int64Array::from(y.to_vec())),
+            Arc::new(Int64Array::from(vec![7; n])),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let mut out = vec![];
+        let mut writer = ArrowWriter::try_new(&mut out, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(out)
+    }
+
+    /// What a committer does with a staged file's receipt: the path and the length come from
+    /// the receipt, the stats from the footer, the partition value from the staged output.
+    fn receipt_data_file(table: &Table, path: &str, bytes: &Bytes) -> DataFile {
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(bytes)
+            .unwrap();
+        ParquetWriter::data_file_builder_from_footer(
+            table.metadata().current_schema().clone(),
+            Arc::new(footer),
+            bytes.len() as u64,
+            path.to_string(),
+            Struct::from_iter([Some(Literal::long(300))]),
+            table.metadata().default_partition_spec_id(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_commits_a_data_file_built_from_a_receipt() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let old = test_data_file(
+            "test/old.parquet",
+            table.metadata().default_partition_spec_id(),
+        );
+        let table = append(&catalog, &table, vec![old.clone()]).await;
+
+        let bytes = parquet_bytes(&[5, 9, 6]);
+        let file = receipt_data_file(&table, "test/staged.parquet", &bytes);
+        assert_eq!(file.record_count(), 3);
+        assert_eq!(file.file_size_in_bytes(), bytes.len() as u64);
+        assert_eq!(file.value_counts()[&2], 3);
+        assert_eq!(file.lower_bounds()[&2], crate::spec::Datum::long(5));
+        assert_eq!(file.upper_bounds()[&2], crate::spec::Datum::long(9));
+        assert_eq!(file.lower_bounds()[&1], crate::spec::Datum::long(300));
+
+        // Nothing exists at the path: the action must not read the data.
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .add_data_files([file])
+            .delete_data_files([old]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let summary = &snapshot.summary().additional_properties;
+        assert_eq!(snapshot.summary().operation, Operation::Overwrite);
+        assert_eq!(summary["added-records"], "3");
+        assert_eq!(summary["added-files-size"], bytes.len().to_string());
+        assert_eq!(summary["total-records"], "3");
+
+        let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let mut found = false;
+        for manifest_file in manifest_list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            for entry in manifest.entries() {
+                if entry.file_path() == "test/staged.parquet" {
+                    found = true;
+                    assert_eq!(entry.status(), ManifestStatus::Added);
+                    let f = entry.data_file();
+                    assert_eq!(
+                        f.partition(),
+                        &Struct::from_iter([Some(Literal::long(300))])
+                    );
+                    assert_eq!(f.lower_bounds()[&2], crate::spec::Datum::long(5));
+                    assert_eq!(f.upper_bounds()[&2], crate::spec::Datum::long(9));
+                    assert_eq!(f.record_count(), 3);
+                }
+            }
+        }
+        assert!(found);
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_trusts_the_receipt_and_does_not_check_the_file() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let spec_id = table.metadata().default_partition_spec_id();
+
+        // A wrong length and a path with no file: the commit records what it is told. Checking
+        // the receipt against the staged file is the committer's job, before it builds this.
+        let bytes = parquet_bytes(&[1, 2]);
+        let file = DataFile {
+            file_size_in_bytes: 1,
+            ..receipt_data_file(&table, "test/missing.parquet", &bytes)
+        };
+        let tx = Transaction::new(&table);
+        let table = tx
+            .overwrite()
+            .add_data_files([file])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let summary = &table.metadata().current_snapshot().unwrap().summary();
+        assert_eq!(summary.additional_properties["added-files-size"], "1");
+        assert_eq!(summary.additional_properties["added-records"], "2");
+
+        // A footer decoded against a schema that shares no field id with the table yields a
+        // file without bounds, which still commits: schema agreement is not checked here either.
+        let other = Arc::new(
+            crate::spec::Schema::builder()
+                .with_fields(vec![
+                    crate::spec::NestedField::required(
+                        90,
+                        "other",
+                        crate::spec::Type::Primitive(crate::spec::PrimitiveType::Long),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let no_stats = ParquetWriter::data_file_builder_from_footer(
+            other,
+            Arc::new(footer),
+            bytes.len() as u64,
+            "test/other-schema.parquet".to_string(),
+            Struct::from_iter([Some(Literal::long(300))]),
+            spec_id,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert!(no_stats.lower_bounds().is_empty());
+        let tx = Transaction::new(&table);
+        tx.overwrite()
+            .add_data_files([no_stats])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_rejects_deleting_a_path_it_adds_in_the_same_commit() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let file = test_data_file(
+            "test/new.parquet",
+            table.metadata().default_partition_spec_id(),
+        );
+
+        // The path is not live in the table, so deleting it fails even though it is also added
+        // here; nothing is committed.
+        let action = Transaction::new(&table)
+            .overwrite()
+            .add_data_files([file.clone()])
+            .delete_data_files([file]);
+        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("test/new.parquet"), "{err}");
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert!(reloaded.metadata().current_snapshot().is_none());
     }
 }
