@@ -613,6 +613,42 @@ impl ParquetWriter {
         Ok(data_files)
     }
 
+    /// Builds a [`DataFileBuilder`] for a Parquet file that someone else wrote, from its footer.
+    ///
+    /// For a committer that holds a receipt (path, length) for a staged file and has decoded
+    /// the footer, so that the file need not be read again. Records counts and min/max bounds
+    /// for every column of `schema` (the table schema the file's field ids refer to), and the
+    /// row count and split offsets from `metadata`. NaN counts and key metadata are not set.
+    ///
+    /// The caller is responsible for the file: `file_size_in_bytes` must be its real length,
+    /// and `partition` must hold the partition values of every row, in the order of the spec
+    /// with id `partition_spec_id`. Nothing here reads the file or checks either.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a column's statistics cannot be converted to a bound of its type.
+    pub fn data_file_builder_from_footer(
+        schema: SchemaRef,
+        metadata: Arc<ParquetMetaData>,
+        file_size_in_bytes: u64,
+        file_path: String,
+        partition: Struct,
+        partition_spec_id: i32,
+    ) -> Result<DataFileBuilder> {
+        let mut builder = Self::parquet_to_data_file_builder(
+            schema,
+            metadata,
+            file_size_in_bytes as usize,
+            file_path,
+            HashMap::new(),
+            None,
+        )?;
+        builder
+            .partition(partition)
+            .partition_spec_id(partition_spec_id);
+        Ok(builder)
+    }
+
     /// `ParquetMetadata` to data file builder
     pub(crate) fn parquet_to_data_file_builder(
         schema: SchemaRef,
