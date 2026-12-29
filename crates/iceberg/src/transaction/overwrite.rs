@@ -41,6 +41,7 @@ pub struct OverwriteAction {
     added_data_files: Vec<DataFile>,
     added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
+    removed_delete_files: Vec<DataFile>,
 }
 
 impl OverwriteAction {
@@ -52,6 +53,7 @@ impl OverwriteAction {
             added_data_files: vec![],
             added_paths: HashSet::new(),
             deleted_data_files: vec![],
+            removed_delete_files: vec![],
         }
     }
 
@@ -82,6 +84,24 @@ impl OverwriteAction {
     /// paths this overwrite also adds and for paths that are not live in the current snapshot.
     pub fn delete_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.deleted_data_files.extend(data_files);
+        self
+    }
+
+    /// Specify delete files (position deletes, equality deletes or deletion vectors) to be
+    /// removed from the table in this overwrite.
+    ///
+    /// Removing a delete file brings back every row it still deletes, and this action does not
+    /// check for that: the caller names only delete files that apply to no data file that stays
+    /// in the table. Deletion vectors of the files given to [`Self::delete_data_files`] are
+    /// removed without being named.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for data files and for delete
+    /// files that are not live in the current snapshot, and with
+    /// [`crate::ErrorKind::PreconditionFailed`] if the overwrite adds and deletes no data file.
+    pub fn remove_delete_files(mut self, delete_files: impl IntoIterator<Item = DataFile>) -> Self {
+        self.removed_delete_files.extend(delete_files);
         self
     }
 
@@ -122,6 +142,16 @@ impl OverwriteAction {
             ));
         }
         if let Some(data_file) = self
+            .removed_delete_files
+            .iter()
+            .find(|f| f.content_type() == DataContentType::Data)
+        {
+            return Err(invalid_data!(
+                "Only delete files can be removed as delete files, got a data file: {}",
+                data_file.file_path()
+            ));
+        }
+        if let Some(data_file) = self
             .deleted_data_files
             .iter()
             .find(|f| self.added_paths.contains(f.file_path()))
@@ -155,6 +185,7 @@ impl TransactionAction for OverwriteAction {
                 .snapshot_properties(self.snapshot_properties.clone())
                 .added_data_files(self.added_data_files.clone())
                 .removed_data_files(self.deleted_data_files.clone())
+                .removed_delete_files(self.removed_delete_files.clone())
                 .fail_missing_delete_paths(true)
                 .build(),
         )
@@ -410,6 +441,81 @@ mod tests {
         let preserved =
             delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
         assert_eq!(preserved, original);
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_removes_the_named_delete_files() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let delete = |content, path| DataFile {
+            content,
+            equality_ids: (content == DataContentType::EqualityDeletes).then(|| vec![1]),
+            ..data_file(&base, path, 1)
+        };
+        let position = delete(DataContentType::PositionDeletes, "test/pos.parquet");
+        let equality = delete(DataContentType::EqualityDeletes, "test/eq.parquet");
+        let kept = delete(DataContentType::PositionDeletes, "test/kept.parquet");
+        let mut producer = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Overwrite)
+                .added_delete_files(vec![position.clone(), equality.clone(), kept])
+                .build(),
+        );
+        let updates = producer.apply(&table).await.unwrap().take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+
+        let rewrite = || {
+            Transaction::new(&table)
+                .overwrite()
+                .add_data_files([data_file(&table, "test/b.parquet", 1)])
+                .delete_data_files([data_file(&table, "test/a.parquet", 1)])
+        };
+        let updates = commit_with_fresh_state(
+            rewrite().remove_delete_files([position.clone(), equality]),
+            &table,
+        )
+        .await
+        .unwrap()
+        .take_updates();
+        let after = Transaction::update_table_metadata(table.clone(), &updates).unwrap();
+        let snapshot = after.metadata().current_snapshot().unwrap();
+        let summary = &snapshot.summary().additional_properties;
+        assert_eq!(summary["removed-delete-files"], "2");
+        assert_eq!(summary["total-delete-files"], "1");
+        assert_eq!(summary["total-data-files"], "1");
+        assert_eq!(current_manifest_entries(&after).await, [
+            (ManifestStatus::Deleted, "test/a.parquet".to_string()),
+            (ManifestStatus::Added, "test/b.parquet".to_string()),
+            (ManifestStatus::Deleted, "test/eq.parquet".to_string()),
+            (ManifestStatus::Existing, "test/kept.parquet".to_string()),
+            (ManifestStatus::Deleted, "test/pos.parquet".to_string()),
+        ]);
+
+        // A data file, a delete file the table does not have, and a removal on its own.
+        let gone = delete(DataContentType::PositionDeletes, "test/gone.parquet");
+        for (action, kind, path) in [
+            (
+                rewrite().remove_delete_files([data_file(&table, "test/a.parquet", 1)]),
+                ErrorKind::DataInvalid,
+                "test/a.parquet",
+            ),
+            (
+                rewrite().remove_delete_files([gone]),
+                ErrorKind::DataInvalid,
+                "test/gone.parquet",
+            ),
+            (
+                Transaction::new(&table)
+                    .overwrite()
+                    .remove_delete_files([position]),
+                ErrorKind::PreconditionFailed,
+                "",
+            ),
+        ] {
+            let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+            assert_eq!(err.kind(), kind, "{err}");
+            assert!(err.message().contains(path), "{err}");
+        }
     }
 
     /// Parquet bytes with the table's three long columns (field ids 1, 2 and 3), `x` constant.
