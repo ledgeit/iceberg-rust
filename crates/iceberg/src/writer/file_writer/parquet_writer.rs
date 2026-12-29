@@ -618,7 +618,8 @@ impl ParquetWriter {
     /// For a committer that holds a receipt (path, length) for a staged file and has decoded
     /// the footer, so that the file need not be read again. Records counts and min/max bounds
     /// for every column of `schema` (the table schema the file's field ids refer to), and the
-    /// row count and split offsets from `metadata`. NaN counts and key metadata are not set.
+    /// row count and split offsets from `metadata`. The table's `write.metadata.metrics.*`
+    /// properties are not applied. NaN counts and key metadata are not set.
     ///
     /// The caller is responsible for the file: `file_size_in_bytes` must be its real length,
     /// and `partition` must hold the partition values of every row, in the order of the spec
@@ -642,6 +643,7 @@ impl ParquetWriter {
             file_path,
             HashMap::new(),
             None,
+            &MetricsModes::default(),
         )?;
         builder
             .partition(partition)

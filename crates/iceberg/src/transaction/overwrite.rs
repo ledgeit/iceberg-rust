@@ -189,7 +189,8 @@ mod tests {
 
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFile, ManifestContentType, ManifestList, ManifestStatus, Operation,
+        DataContentType, DataFile, Literal, ManifestContentType, ManifestList, ManifestStatus,
+        Operation, Struct,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
@@ -460,10 +461,7 @@ mod tests {
     async fn test_overwrite_commits_a_data_file_built_from_a_receipt() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let old = test_data_file(
-            "test/old.parquet",
-            table.metadata().default_partition_spec_id(),
-        );
+        let old = data_file(&table, "test/old.parquet", 1);
         let table = append(&catalog, &table, vec![old.clone()]).await;
 
         let bytes = parquet_bytes(&[5, 9, 6]);
@@ -582,13 +580,9 @@ mod tests {
     async fn test_overwrite_rejects_deleting_a_path_it_adds_in_the_same_commit() {
         let catalog = new_memory_catalog().await;
         let table = make_v3_minimal_table_in_catalog(&catalog).await;
-        let file = test_data_file(
-            "test/new.parquet",
-            table.metadata().default_partition_spec_id(),
-        );
+        let file = data_file(&table, "test/new.parquet", 1);
 
-        // The path is not live in the table, so deleting it fails even though it is also added
-        // here; nothing is committed.
+        // One overwrite cannot both add and delete a path; nothing is committed.
         let action = Transaction::new(&table)
             .overwrite()
             .add_data_files([file.clone()])
