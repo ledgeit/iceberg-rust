@@ -58,6 +58,7 @@ mod expire_snapshots;
 mod manage_snapshots;
 mod overwrite;
 mod replace_table;
+mod rewrite_manifests;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
@@ -80,6 +81,7 @@ pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
 pub use crate::transaction::overwrite::OverwriteAction;
 pub use crate::transaction::replace_table::ReplaceTableAction;
+pub use crate::transaction::rewrite_manifests::RewriteManifestsAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
@@ -194,6 +196,11 @@ impl Transaction {
     /// Creates an overwrite action.
     pub fn overwrite(&self) -> OverwriteAction {
         OverwriteAction::new()
+    }
+
+    /// Creates a rewrite manifests action, which merges small manifests into fewer larger ones.
+    pub fn rewrite_manifests(&self) -> RewriteManifestsAction {
+        RewriteManifestsAction::new()
     }
 
     /// Creates replace sort order action.
